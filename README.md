@@ -1,2 +1,17 @@
 # FuelPass PTS-2
-Independent electronic fueling MVP. Source and deployment configuration follow in the initial application commit. Demonstration only; live pump control is disabled.
+Independent WAIE-inspired electronic fueling MVP. Python 3 standard library, SQLite and responsive HTML/JS. No external dependencies. No affiliation with ALDREES or Technotrade.
+
+## Start locally
+PowerShell: `$env:ADMIN_PASSWORD = 'replace-with-a-long-unique-password'`; then `python app.py`. Open http://localhost:8000 and sign in as `admin` using the password you set. On Linux/macOS, use `ADMIN_PASSWORD='replace-with-a-long-unique-password' python app.py`. Keep the local server on a trusted network. Change PORT if needed. Database is created automatically; no demo records or default passwords are seeded.
+
+## Try it
+Create a customer, credit the demo wallet, register a vehicle and tag with a daily monetary limit, register a PTS-2 station, then simulate a sale. Check the wallet ledger, dashboard and CSV export. Product prices are illustrative and are not live Saudi prices. Daily limits reset at UTC midnight. Only one administrator account is implemented. All simulated sales are clearly marked, separate from actual device packets. No payment gateway or physical pump control.
+
+## PTS-2 receiver
+Reference: Technotrade jsonPTS protocol R114 (17 August 2025), remote upload section. Supports UploadStatus, UploadPumpTransaction, UploadTankMeasurement, UploadInTankDelivery, UploadAlertRecord, UploadConfiguration, UploadPayment, UploadShift, UploadGpsRecord. Each valid packet is stored with the full data object; confirmation uses the corresponding Id, Type and Message OK. Exact repeated packets are deduplicated, not financial transactions. Latest status is updated on each status upload. Incoming transactions are not automatically settled; production reconciliation is not implemented. One authenticated device is supported. Set PTS2_ID and a unique PTS2_SECRET (24+ characters) in the environment. A device or trusted station gateway must send HTTPS POST /jsonPTS using HTTP Basic auth with the device ID and secret. This is an application-side authentication choice, not a claim that every PTS-2 firmware supports it. Verify actual firmware authentication and signing requirements before connecting equipment. Unrecognised request types including tag balance requests are rejected. No PumpAuthorize or other outbound commands are implemented. The receiver does not provide authorisation for actual dispensing. Keep the physical controller and station safety systems independently configured and tested.
+
+## Render deployment
+Blueprint defaults to free demo service, Frankfurt, generated admin password and health endpoint /health. With manual setup use build command `python -m py_compile app.py && python -m unittest -v test_app.py`, start command `python app.py`, set ADMIN_PASSWORD to a strong unique value, ADMIN_USER=admin, CURRENCY=SAR. Retrieve or change the password only inside Render Dashboard. Free Render storage is ephemeral: do not store real balances or production data. For durable operation use a paid persistent disk and set DB_PATH to its mounted path, or migrate to PostgreSQL. Do not deploy real operations without authentication hardening, per-device credentials, device signature verification, role-based access, backups, reconciliation, safety and end-to-end commissioning.
+
+## Verification
+`python -m unittest -v test_app.py` runs backend tests. `node --check app.js` checks JS syntax if Node is installed. UI is not independently browser-tested.
