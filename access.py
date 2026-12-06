@@ -5,6 +5,10 @@ from datetime import datetime,timezone
 FEATURES=['Overview','Live forecourt','Tank monitoring','Reports & analytics','Customers & wallets','Vehicles & RFID','Stations','Fuel authorisation','Transactions','PTS-2 integration','PTS-2 configuration','Controller transactions','Audit log']
 MANAGE={'Customers & wallets','Vehicles & RFID','Stations','Fuel authorisation','PTS-2 integration','PTS-2 configuration'}
 POST_FEATURE={'customer':'Customers & wallets','credit':'Customers & wallets','vehicle':'Vehicles & RFID','toggle':'Vehicles & RFID','station':'Stations','simulate':'Fuel authorisation','controller_register':'PTS-2 integration','controller_edit':'PTS-2 integration','controller_rotate':'PTS-2 integration','controller_toggle':'PTS-2 integration','controller_refresh':'PTS-2 integration','poll_save':'PTS-2 configuration','poll_test':'PTS-2 configuration','poll_sync':'PTS-2 configuration'}
+from workflows import FEATURES as WORKFLOW_FEATURES
+FEATURES.extend(WORKFLOW_FEATURES.values())
+MANAGE.update(WORKFLOW_FEATURES.values())
+POST_FEATURE.update({'workflow_'+k:v for k,v in WORKFLOW_FEATURES.items()})
 TTL=43200
 def init(c):
     c.executescript("""CREATE TABLE IF NOT EXISTS app_users(username TEXT PRIMARY KEY,display_name TEXT NOT NULL,salt TEXT NOT NULL,password_hash TEXT NOT NULL,permissions TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL);

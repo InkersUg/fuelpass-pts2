@@ -174,7 +174,7 @@ class DebugTests(PollTests):
   url='http://127.0.0.1:'+str(srv.server_port)
   token='Basic '+base64.b64encode((app.ADMIN+':'+app.PASSWORD).encode()).decode()
   try:
-   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],6)
+   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],7)
    for path in ('/','/app.js','/style.css','/api/state','/api/operations','/api/analytics?date=2025-08-17','/api/analytics.csv?date=2025-08-17'):
     with urllib.request.urlopen(urllib.request.Request(url+path,headers={'Authorization':token}),timeout=5) as r:self.assertEqual(r.status,200)
    with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(url+'/api/state',timeout=5)
@@ -236,7 +236,42 @@ class AccessTests(unittest.TestCase):
   self.assertEqual(self.request('/api/state',cookie=u)[0],401)
   self.assertEqual(self.request('/api/login',{'username':'operator','password':'operator-password'})[0],401)
   self.login('operator','replacement-password')
+class WorkflowTests(AccessTests):
+ def test_delivery_and_permission(self):
+  a=self.login(app.ADMIN,app.PASSWORD)
+  self.request('/api/station',{'name':'Site','device':'site-1'},a)
+  body={'operation':'create','station':1,'reference':'D1','tank':'Tank 1','product':'Diesel','supplier':'Supplier','ordered':'1000'}
+  status,r,_=self.request('/api/workflow_deliveries',body,a);self.assertEqual(status,200);rid=r['id']
+  self.assertEqual(self.request('/api/workflow_deliveries',{'operation':'transition','id':rid,'status':'Received','received':'950'},a)[0],400)
+  self.assertEqual(self.request('/api/workflow_deliveries',{'operation':'transition','id':rid,'status':'In transit'},a)[0],200)
+  self.assertEqual(self.request('/api/workflow_deliveries',{'operation':'transition','id':rid,'status':'Received','received':'950'},a)[0],200)
+  self.assertEqual(self.request('/api/workflow/deliveries',cookie=a)[1]['records'][0]['payload']['order_variance'],'-50')
+  self.request('/api/user_create',{'username':'deliveryreader','display_name':'Reader','password':'delivery-reader-123','permissions':{'Fuel deliveries':'view'}},a)
+  u=self.login('deliveryreader','delivery-reader-123')
+  self.assertEqual(self.request('/api/workflow/deliveries',cookie=u)[0],200)
+  self.assertEqual(self.request('/api/workflow_deliveries',body,u)[0],403)
+  self.assertEqual(self.request('/api/workflow/tickets',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/workflow/deliveries.csv',cookie=u)[0],200)
+ def test_shift_and_variance(self):
+  a=self.login(app.ADMIN,app.PASSWORD);self.request('/api/station',{'name':'Site','device':'site-1'},a)
+  b={'operation':'create','station':1,'reference':'S1','shift':'Morning','attendant':'Operator','opening_cash':'20'}
+  r=self.request('/api/workflow_shifts',b,a);self.assertEqual(r[0],200)
+  self.assertEqual(self.request('/api/workflow_shifts',{**b,'reference':'S2'},a)[0],400)
+  self.assertEqual(self.request('/api/workflow_shifts',{'operation':'transition','id':r[1]['id'],'status':'Closed','expected_cash':'200','cash_handover':'195'},a)[0],200)
+  self.assertEqual(self.request('/api/workflow/shifts',cookie=a)[1]['records'][0]['payload']['cash_variance'],'-5')
+  b={'operation':'create','station':1,'reference':'V1','tank':'Tank 1','product':'Diesel','date':'2026-12-06','opening':'1000','deliveries':'200','dispensed':'400','closing':'790'}
+  self.assertEqual(self.request('/api/workflow_variance',b,a)[0],200)
+  self.assertEqual(self.request('/api/workflow/variance',cookie=a)[1]['records'][0]['payload']['variance'],'-10')
+ def test_ticket_and_fleet(self):
+  a=self.login(app.ADMIN,app.PASSWORD);self.request('/api/station',{'name':'Site','device':'site-1'},a)
+  self.request('/api/customer',{'name':'Customer','kind':'Corporate'},a)
+  self.assertEqual(self.request('/api/vehicle',{'customer':1,'plate':'TEST123','tag':'ABCDEF','product':'Diesel','daily_limit':'100'},a)[0],200)
+  for kind,b in [('tickets',{'station':1,'reference':'T1','title':'Probe offline','description':'Check probe','priority':'High','category':'Tank'}),('maintenance',{'vehicle':1,'reference':'M1','task':'Oil service','due':'2020-01-01'}),('compliance',{'vehicle':1,'reference':'C1','document':'Insurance','issued':'2019-01-01','expires':'2020-01-01'})]:
+   self.assertEqual(self.request('/api/workflow_'+kind,{'operation':'create',**b},a)[0],200)
+  self.assertEqual(self.request('/api/workflow/maintenance',cookie=a)[1]['records'][0]['advisory'],'Overdue')
+  self.assertEqual(self.request('/api/workflow/compliance',cookie=a)[1]['records'][0]['advisory'],'Overdue')
 if __name__=='__main__': unittest.main()
+
 
 
 

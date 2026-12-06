@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-import pts2, operations, polling, threading, access
+import pts2, operations, polling, threading, access, workflows
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS status(device TEXT PRIMARY KEY,payload TEXT,received 
         pts2.init(c)
         polling.init(c)
         access.init(c)
+        workflows.init(c)
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def money(v):
     try: d=Decimal(str(v)); assert d.is_finite() and d>0 and d<=10000000 and d==d.quantize(Decimal('.01')); return int(d*100)
@@ -137,13 +138,22 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with conn() as c:c.execute('SELECT 1 FROM pts_controllers LIMIT 1').fetchone()
             except sqlite3.Error:return self.reply(503,{'status':'database unavailable'})
-            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':6})
+            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':7})
         assets={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css'),'/app.js':('app.js','text/javascript')}
         if path in assets:
             f,t=assets[path];return self.reply(200,(ROOT/f).read_bytes(),t)
         p=self.require_user()
         if not p:return
         if path=='/api/me':return self.reply(200,p)
+        if path.startswith('/api/workflow/'):
+            key=path.rsplit('/',1)[1];export=key.endswith('.csv');kind=key[:-4] if export else key
+            if kind not in workflows.FEATURES:return self.reply(404,{'error':'Unknown workflow'})
+            if not self.require_feature(p,workflows.FEATURES[kind]):return
+            try:
+                with conn() as c:
+                    if export:return self.reply(200,workflows.csv_export(c,kind),'text/csv',{'Content-Disposition':'attachment; filename="'+kind+'.csv"'})
+                    return self.reply(200,workflows.state(c,kind))
+            except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/users':
             if not self.require_admin(p):return
             with conn() as c:return self.reply(200,{'users':access.users(c),'features':access.FEATURES,'manage_features':sorted(access.MANAGE)})
@@ -222,7 +232,8 @@ class Handler(BaseHTTPRequestHandler):
                 result=polling.execute(conn,b.get('device'),'test' if path.endswith('_test') else 'manual')
                 return self.reply(200,result)
             with conn() as c:
-                if path=='/api/poll_save': result=polling.save(c,b)
+                if path.startswith('/api/workflow_'):result=workflows.action(c,path[len('/api/workflow_'):],b,p['username'])
+                elif path=='/api/poll_save': result=polling.save(c,b)
                 elif device: result,sig=pts2.ingest(c,b,self.headers,raw)
                 elif path.startswith('/api/controller_'): result=pts2.act(c,path[5:],b)
                 elif path.startswith('/api/'): act(c,path[5:],b);result={'ok':True}
