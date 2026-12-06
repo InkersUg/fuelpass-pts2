@@ -9,7 +9,8 @@ ALARMS=['CriticalHighProduct','HighProduct','LowProduct','CriticalLowProduct','H
 def obj(x): return x if isinstance(x,dict) else {}
 def arr(x): return x if isinstance(x,list) else []
 def num(x):
-    return x if type(x) in (int,float) and math.isfinite(x) else None
+    try:return x if type(x) in (int,float) and math.isfinite(x) else None
+    except OverflowError:return None
 def ids(x,maximum): return [v for v in arr(x) if type(v) is int and 1<=v<=maximum]
 def at(x,i): return x[i] if isinstance(x,list) and i<len(x) else None
 def stamp(s):
@@ -25,11 +26,12 @@ def decode(s):
     except (ValueError,TypeError):return {}
 def snapshots(c,station=0,now=None):
     now=now or datetime.now(timezone.utc)
-    q='''SELECT p.device,p.label,p.station,p.zone,p.period,p.active,p.last_seen,p.firmware,p.configuration,s.name station_name,st.payload,st.received FROM pts_controllers p JOIN stations s ON s.id=p.station LEFT JOIN status st ON st.device=p.device WHERE (?=0 OR p.station=?) ORDER BY s.name,p.device'''
+    q='''SELECT p.device,p.label,p.station,p.zone,p.period,p.active,p.last_seen,p.firmware,p.configuration,s.name station_name,st.payload,st.received,COALESCE(q.auto,0) auto_poll FROM pts_controllers p JOIN stations s ON s.id=p.station LEFT JOIN status st ON st.device=p.device LEFT JOIN pts_poll q ON q.device=p.device WHERE (?=0 OR p.station=?) ORDER BY s.name,p.device'''
     controllers=[]; pumps=[]; tanks=[]
     for r in c.execute(q,(station,station)):
-        d=decode(r['payload']); common={'device':r['device'],'station':r['station'],'station_name':r['station_name'],'controller':r['label'],'received':r['received'],'local_time':d.get('DateTime'),'freshness':freshness(r['received'],r['period'],r['active'],now)}
-        controllers.append({**common,'heartbeat':r['last_seen'],'connection':freshness(r['last_seen'],r['period'],r['active'],now),'firmware':r['firmware'],'configuration':r['configuration'],'cpu_temperature':num(d.get('CpuTemperature')),'power_down':d.get('PowerDownDetected'),'battery':num(d.get('BatteryVoltage'))})
+        period=max(r['period'],60) if r['auto_poll'] else r['period']
+        d=decode(r['payload']); common={'device':r['device'],'station':r['station'],'station_name':r['station_name'],'controller':r['label'],'received':r['received'],'local_time':d.get('DateTime'),'freshness':freshness(r['received'],period,r['active'],now)}
+        controllers.append({**common,'heartbeat':r['last_seen'],'connection':freshness(r['last_seen'],period,r['active'],now),'firmware':r['firmware'],'configuration':r['configuration'],'cpu_temperature':num(d.get('CpuTemperature')),'power_down':d.get('PowerDownDetected'),'battery':num(d.get('BatteryVoltage'))})
         found={}
         for key,status in [('IdleStatus','Idle'),('FillingStatus','Dispensing'),('EndOfTransactionStatus','Transaction ended'),('OfflineStatus','Offline')]:
             group=obj(obj(d.get('Pumps')).get(key))

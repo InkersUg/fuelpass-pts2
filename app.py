@@ -19,10 +19,11 @@ class ClosingConnection(sqlite3.Connection):
         try: return super().__exit__(*args)
         finally: self.close()
 def conn():
-    c=sqlite3.connect(DB,timeout=10,factory=ClosingConnection); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); return c
+    c=sqlite3.connect(DB,timeout=10,factory=ClosingConnection); c.row_factory=sqlite3.Row; c.execute('PRAGMA foreign_keys=ON'); c.execute('PRAGMA busy_timeout=10000'); return c
 def init():
     Path(DB).parent.mkdir(parents=True,exist_ok=True)
     with conn() as c:
+        c.execute('PRAGMA journal_mode=WAL')
         c.executescript('''CREATE TABLE IF NOT EXISTS customers(id INTEGER PRIMARY KEY,name TEXT NOT NULL,kind TEXT NOT NULL,balance INTEGER NOT NULL DEFAULT 0 CHECK(balance>=0));
 CREATE TABLE IF NOT EXISTS vehicles(id INTEGER PRIMARY KEY,customer INTEGER REFERENCES customers(id),plate TEXT UNIQUE NOT NULL,tag TEXT UNIQUE NOT NULL,product TEXT NOT NULL, daily_limit INTEGER NOT NULL CHECK(daily_limit>0),active INTEGER NOT NULL DEFAULT 1);
 CREATE TABLE IF NOT EXISTS stations(id INTEGER PRIMARY KEY,name TEXT NOT NULL,device TEXT UNIQUE NOT NULL);
@@ -110,10 +111,19 @@ class Handler(BaseHTTPRequestHandler):
         if self.auth(ADMIN,PASSWORD): return True
         self.reply(401,{'error':'Administrator login required'},headers={'WWW-Authenticate':'Basic realm="FuelPass", charset="UTF-8"'}); return False
     def do_HEAD(self):
-        self.send_response(200 if urlsplit(self.path).path=='/health' else 401); self.send_header('Content-Length','0'); self.end_headers()
+        path=urlsplit(self.path).path
+        public=path=='/health'
+        allowed=public or self.auth(ADMIN,PASSWORD)
+        self.send_response(200 if allowed else 401)
+        if not allowed:self.send_header('WWW-Authenticate','Basic realm="FuelPass", charset="UTF-8"')
+        self.send_header('Content-Length','0');self.end_headers()
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':4})
+        if path=='/health':
+            try:
+                with conn() as c:c.execute('SELECT 1 FROM pts_controllers LIMIT 1').fetchone()
+            except sqlite3.Error:return self.reply(503,{'status':'database unavailable'})
+            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':5})
         if not self.admin(): return
         if path in ('/api/operations','/api/analytics','/api/analytics.csv'):
             try:
@@ -127,7 +137,9 @@ class Handler(BaseHTTPRequestHandler):
             except (ValueError,OverflowError):return self.reply(400,{'error':'Invalid station, date or report period'})
             except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/state':
-            with conn() as c: return self.reply(200,state(c))
+            try:
+                with conn() as c:return self.reply(200,state(c))
+            except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/controller-report.csv':
             with conn() as c: data=pts2.state(c)['controller_transactions']
             s=io.StringIO(); keys=['device','station_name','pump','nozzle','transaction_no','ended','tag','product','volume','price','amount','conflict','received']; w=csv.DictWriter(s,fieldnames=keys,extrasaction='ignore'); w.writeheader()
@@ -148,7 +160,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.headers.get_content_type()!='application/json': raise ValueError('JSON required')
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=1024*1024: raise ValueError('Invalid request length')
-            raw=self.rfile.read(n); b=json.loads(raw);
+            raw=self.rfile.read(n); b=json.loads(raw,parse_constant=lambda x: (_ for _ in ()).throw(ValueError('Non-finite JSON number')));
             if not isinstance(b,dict): raise ValueError('JSON object required')
             if not device and self.headers.get('X-FuelPass-Request')!='1': raise ValueError('Missing request header')
             if path in ('/api/poll_test','/api/poll_sync'):

@@ -106,6 +106,13 @@ def decimal_field(x):
         if not d.is_finite() or abs(d)>Decimal('1000000000000'): raise ValueError('Invalid numerical transaction field')
         return format(d,'f')
     except InvalidOperation: raise ValueError('Invalid numerical transaction field')
+# Compare stable overlapping business fields, not transport-specific optional metadata.
+NUMERIC_FIELDS={'Volume','TCVolume','Price','Amount','TotalVolume','TotalAmount'}
+COMPARE_FIELDS=NUMERIC_FIELDS|{'Nozzle','Tag','Tank','FuelGradeId','DateTimeStart'}
+def comparable(k,v):
+    if k in NUMERIC_FIELDS:return Decimal(decimal_field(v))
+    if k=='Tag':return str(v).upper()
+    return v
 def normalize(c,r,d,received):
     pump=integer(d.get('Pump'),1,120); tx=integer(d.get('Transaction'),1,65535)
     end=d.get('DateTime')
@@ -114,10 +121,20 @@ def normalize(c,r,d,received):
     ident=digest([r['device'],pump,tx,end]); raw=canonical(d)
     prev=c.execute('SELECT payload FROM pts_transactions WHERE identity=?',(ident,)).fetchone()
     if prev:
-        if prev['payload']!=raw:c.execute('UPDATE pts_transactions SET conflict=1 WHERE identity=?',(ident,))
-        return
+        old=json.loads(prev['payload'])
+        if any(comparable(k,old[k])!=comparable(k,d[k]) for k in COMPARE_FIELDS if old.get(k) is not None and d.get(k) is not None):
+            c.execute('UPDATE pts_transactions SET conflict=1 WHERE identity=?',(ident,))
+            return False
+        # Enrich missing optional fields; preserve the first observed financial values.
+        merged=dict(old)
+        for k,v in d.items():
+            if v is not None and (merged.get(k) is None or k=='IsPaid'):merged[k]=v
+        c.execute('UPDATE pts_transactions SET nozzle=?,tag=?,product=?,volume=?,price=?,amount=?,payload=? WHERE identity=?',
+                  (merged.get('Nozzle'),str(merged.get('Tag') or '').upper()[:32],str(merged.get('FuelGradeName') or '')[:100],decimal_field(merged.get('Volume')),decimal_field(merged.get('Price')),decimal_field(merged.get('Amount')),canonical(merged),ident))
+        return False
     nozzle=integer(d['Nozzle'],1,6) if d.get('Nozzle') is not None else None
     c.execute('INSERT INTO pts_transactions(identity,device,station,pump,transaction_no,ended,nozzle,tag,product,volume,price,amount,payload,received) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)',(ident,r['device'],r['station'],pump,tx,end,nozzle,str(d.get('Tag') or '').upper()[:32],str(d.get('FuelGradeName') or '')[:100],decimal_field(d.get('Volume')),decimal_field(d.get('Price')),decimal_field(d.get('Amount')),raw,received))
+    return True
 def ingest(c,b,headers,raw):
     c.execute('BEGIN IMMEDIATE')
     r,key=authenticate(c,b,headers,raw); device=r['device']; packets=b.get('Packets')
@@ -129,12 +146,19 @@ def ingest(c,b,headers,raw):
         if type(pid) is not int or not 1<=pid<=65535 or not isinstance(typ,str) or typ not in TYPES or not isinstance(d,dict): raise ValueError('Unsupported or malformed upload')
         # Configuration can include local user passwords; never persist those.
         safe=redact(d); payload=canonical(safe); h=digest([device,typ,pid,safe])
-        c.execute('INSERT OR IGNORE INTO uploads VALUES(?,?,?,?,?,?)',(h,device,typ,pid,payload,received))
+        new_packet=c.execute('INSERT OR IGNORE INTO uploads VALUES(?,?,?,?,?,?)',(h,device,typ,pid,payload,received)).rowcount
         if typ=='UploadPumpTransaction': normalize(c,r,safe,received)
         if typ=='UploadStatus':
-            last_status=received
-            if d: c.execute('INSERT INTO status VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload,received=excluded.received',(device,payload,received));ws=0
-        if typ=='UploadConfiguration':
+            if new_packet:
+                last_status=received
+                if d:
+                    old=c.execute('SELECT payload FROM status WHERE device=?',(device,)).fetchone()
+                    old_time=json.loads(old['payload']).get('DateTime') if old else None
+                    new_time=d.get('DateTime')
+                    # Do not replace a newer snapshot with a delayed historical packet.
+                    if not (isinstance(old_time,str) and isinstance(new_time,str) and new_time<old_time):
+                        c.execute('INSERT INTO status VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload,received=excluded.received',(device,payload,received));ws=0
+        if typ=='UploadConfiguration' and new_packet:
             c.execute('INSERT INTO pts_configuration VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload,received=excluded.received',(device,payload,received));wc=0
         out.append({'Id':pid,'Type':typ,'Error':False,'Message':'OK'})
     if ws:out[-1]['GetStatus']=True

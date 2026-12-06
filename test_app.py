@@ -142,7 +142,48 @@ class PollTests(SyncTests):
   def wrong(r):return self.fake({**r,'device':'ABCD'})
   self.assertRaises(ValueError,polling.execute,app.conn,self.device,'test',wrong)
   with app.conn() as c:self.assertFalse(c.execute('select verified from pts_poll').fetchone()[0])
+class DebugTests(PollTests):
+ def test_cross_transport_optional_fields(self):
+  import polling
+  self.settings();polling.execute(app.conn,self.device,'manual',self.fake)
+  self.send([self.packet(12,ConfigurationId='ABCD',IsPaid=True,TotalVolume=100)])
+  with app.conn() as c:
+   s=app.state(c)['controller_transactions'];self.assertEqual(len(s),1);self.assertEqual(s[0]['conflict'],0);self.assertIn('"IsPaid":true',s[0]['payload'])
+ def test_snapshot_out_of_order(self):
+  p={'Id':10,'Type':'UploadStatus','Data':{'DateTime':'2026-12-06T12:00:00','Pumps':{'IdleStatus':{'Ids':[1]}}}}
+  self.send([p]);self.send([{'Id':11,'Type':'UploadStatus','Data':{'DateTime':'2026-12-06T11:00:00','Pumps':{'OfflineStatus':{'Ids':[1]}}}}])
+  with app.conn() as c:self.assertIn('IdleStatus',c.execute('select payload from status').fetchone()[0])
+ def test_identity_failure_revokes_auto(self):
+  import polling
+  self.settings();polling.execute(app.conn,self.device,'test',self.fake);self.settings(True)
+  def wrong(r):return self.fake({**r,'device':'ABCD'})
+  self.assertRaises(ValueError,polling.execute,app.conn,self.device,'auto',wrong)
+  with app.conn() as c:
+   r=c.execute('select verified,auto from pts_poll').fetchone();self.assertEqual(tuple(r),(0,0))
+ def test_reconfigure_clears_previous_verification(self):
+  import polling
+  self.settings();polling.execute(app.conn,self.device,'test',self.fake)
+  with app.conn() as c:polling.save(c,{'device':self.device,'host':'other.example.com','port':443,'protocol':'https','auth':'digest','username':'monitor','auto':False})
+  with app.conn() as c:
+   r=c.execute('select verified,model,last_test from pts_poll').fetchone();self.assertEqual(tuple(r),(0,None,None))
+ def test_http_routes(self):
+  import threading,urllib.request,urllib.error,base64,json
+  old=app.PASSWORD;app.PASSWORD='local-test-password'
+  srv=app.ThreadingHTTPServer(('127.0.0.1',0),app.Handler)
+  t=threading.Thread(target=srv.serve_forever,daemon=True);t.start()
+  url='http://127.0.0.1:'+str(srv.server_port)
+  token='Basic '+base64.b64encode((app.ADMIN+':'+app.PASSWORD).encode()).decode()
+  try:
+   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],5)
+   for path in ('/','/app.js','/style.css','/api/state','/api/operations','/api/analytics?date=2025-08-17','/api/analytics.csv?date=2025-08-17'):
+    with urllib.request.urlopen(urllib.request.Request(url+path,headers={'Authorization':token}),timeout=5) as r:self.assertEqual(r.status,200)
+   with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(url+'/api/state',timeout=5)
+   self.assertEqual(e.exception.code,401)
+   with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(urllib.request.Request(url+'/api/poll_save',data=b'{}',headers={'Authorization':token,'Content-Type':'application/json'}),timeout=5)
+   self.assertEqual(e.exception.code,400)
+  finally:srv.shutdown();srv.server_close();app.PASSWORD=old
 if __name__=='__main__': unittest.main()
+
 
 
 

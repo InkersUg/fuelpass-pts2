@@ -44,7 +44,7 @@ def save(c,b):
     changed=not old or tuple(old[k] for k in ('host','port','protocol','auth','username'))!=(host,port,protocol,auth,username)
     if auto and (changed or not old['verified']):raise ValueError('Save settings and verify controller identity before enabling auto sync')
     c.execute("""INSERT INTO pts_poll(device,host,port,protocol,auth,username,auto) VALUES(?,?,?,?,?,?,?)
-ON CONFLICT(device) DO UPDATE SET host=excluded.host,port=excluded.port,protocol=excluded.protocol,auth=excluded.auth,username=excluded.username,auto=excluded.auto,verified=CASE WHEN ? THEN 0 ELSE pts_poll.verified END,revision=pts_poll.revision+1,cursor=CASE WHEN ? THEN NULL ELSE pts_poll.cursor END,last_error=NULL""",(device,host,port,protocol,auth,username,int(auto),int(changed),int(changed)))
+ON CONFLICT(device) DO UPDATE SET host=excluded.host,port=excluded.port,protocol=excluded.protocol,auth=excluded.auth,username=excluded.username,auto=excluded.auto,verified=CASE WHEN ? THEN 0 ELSE pts_poll.verified END,revision=pts_poll.revision+1,cursor=CASE WHEN ? THEN NULL ELSE pts_poll.cursor END,model=CASE WHEN ? THEN NULL ELSE pts_poll.model END,firmware=CASE WHEN ? THEN NULL ELSE pts_poll.firmware END,last_test=CASE WHEN ? THEN NULL ELSE pts_poll.last_test END,last_sync=CASE WHEN ? THEN NULL ELSE pts_poll.last_sync END,last_error=NULL""",(device,host,port,protocol,auth,username,int(auto),int(changed),int(changed),int(changed),int(changed),int(changed),int(changed)))
     pts2.note(c,'PTS-2 polling settings saved',device);return {'ok':True}
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self,*args,**kwargs):raise ValueError('Controller redirects are not supported')
@@ -80,11 +80,12 @@ def data(client,typ,payload=None,expected=None):
     t,d=client.call(typ,payload)
     if expected and t not in expected:raise ValueError('Unexpected response type for '+typ)
     return d
+class IdentityMismatch(ValueError):pass
 def identity(client,device):
     d=data(client,'GetUniqueIdentifier',expected={'UniqueIdentifier'})
-    if not isinstance(d,dict) or pts2.identifier(d.get('Id',d.get('ID')))!=device:raise ValueError('Physical PTS-2 identifier does not match registration')
+    if not isinstance(d,dict) or pts2.identifier(d.get('Id',d.get('ID')))!=device:raise IdentityMismatch('Physical PTS-2 identifier does not match registration')
     model=data(client,'GetControllerType',expected={'ControllerType'});fw=data(client,'GetFirmwareInformation',expected={'FirmwareInformation'})
-    if not isinstance(model,dict) or not str(model.get('Type','')).startswith('PTS-2'):raise ValueError('Controller is not PTS-2')
+    if not isinstance(model,dict) or not str(model.get('Type','')).startswith('PTS-2'):raise IdentityMismatch('Controller is not PTS-2')
     return {'model':str(model['Type'])[:80],'firmware':json.dumps(pts2.redact(fw),separators=(',',':'))[:1000]}
 def configured(d,k,maxid):
     if not isinstance(d,dict) or not isinstance(d.get(k),list):raise ValueError('Invalid equipment configuration')
@@ -97,9 +98,10 @@ def collect(client,r,kind):
     clock=data(client,'GetDateTime',expected={'DateTime'});end=datetime.fromisoformat(clock['DateTime'])
     if end.tzinfo is not None:raise ValueError('Expected controller-local clock')
     start=end-timedelta(hours=24)
-    if kind=='auto' and r.get('cursor'):
+    if r.get('cursor'):
         prev=datetime.fromisoformat(r['cursor'])
-        if prev<=end:
+        if prev>end:raise ValueError('Controller clock moved backwards; review clock and reset sync cursor by reconfiguring connection')
+        if kind=='auto' or prev<start:
             start=prev-timedelta(minutes=2);end=min(end,start+timedelta(hours=24))
     pc=data(client,'GetPumpsConfiguration',expected={'PumpsConfiguration'});pr=data(client,'GetProbesConfiguration',expected={'ProbesConfiguration'})
     grades=data(client,'GetFuelGradesConfiguration',expected={'FuelGradesConfiguration'});prices=data(client,'GetFuelGradesPrices',expected={'FuelGradesPrices'})
@@ -150,25 +152,13 @@ def execute(conn,device,kind,client_factory=Client):
                 c.execute('UPDATE pts_poll SET verified=1,model=?,firmware=?,last_test=?,last_error=NULL WHERE device=?',(ident['model'],ident['firmware'],now,device))
                 if kind!='test':
                     controller=c.execute('SELECT * FROM pts_controllers WHERE device=?',(device,)).fetchone()
-                    # Same logical transaction key as push. Report and upload can have different optional fields.
-                    inserted=0
-                    for t in result['transactions']:
-                        safe=pts2.redact(t); key=pts2.digest([device,safe.get('Pump'),safe.get('Transaction'),safe.get('DateTime')])
-                        prior=c.execute('SELECT payload FROM pts_transactions WHERE identity=?',(key,)).fetchone()
-                        if prior:
-                            p=json.loads(prior['payload'])
-                            def differs(k):
-                                if p.get(k) is None or safe.get(k) is None:return False
-                                if k in ('Volume','Price','Amount','TotalVolume','TotalAmount'):return pts2.decimal_field(p[k])!=pts2.decimal_field(safe[k]) and float(p[k])!=float(safe[k])
-                                return p[k]!=safe[k]
-                            if any(differs(k) for k in ('Nozzle','Volume','Price','Amount','Tag','TotalVolume','TotalAmount')):c.execute('UPDATE pts_transactions SET conflict=1 WHERE identity=?',(key,))
-                        else:pts2.normalize(c,controller,safe,now);inserted+=1
+                    inserted=sum(bool(pts2.normalize(c,controller,pts2.redact(t),now)) for t in result['transactions'])
                     snapshot=pts2.canonical(pts2.redact(result['snapshot']))
                     c.execute('INSERT INTO status VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload,received=excluded.received',(device,snapshot,now))
                     for m in result['measurements']:
                         safe=pts2.redact(m);h=pts2.digest([device,'poll-measurement',safe]);c.execute('INSERT OR IGNORE INTO uploads VALUES(?,?,?,?,?,?)',(h,device,'UploadTankMeasurement',0,pts2.canonical(safe),now))
                     c.execute('INSERT INTO pts_configuration VALUES(?,?,?) ON CONFLICT(device) DO UPDATE SET payload=excluded.payload,received=excluded.received',(device,pts2.canonical(pts2.redact(result['configuration'])),now))
-                    c.execute('UPDATE pts_controllers SET last_seen=?,last_status=? WHERE device=?',(now,now,device))
+                    c.execute('UPDATE pts_controllers SET last_seen=?,last_status=?,firmware=COALESCE(firmware,?) WHERE device=?',(now,now,ident['firmware'],device))
                     c.execute('UPDATE pts_poll SET last_sync=?,cursor=? WHERE device=?',(now,result['cursor'],device))
                     detail=f"Read {len(result['transactions'])} transactions; {inserted} new; {len(result['measurements'])} probe readings"
                 else:detail='Physical controller identity verified'
@@ -177,7 +167,11 @@ def execute(conn,device,kind,client_factory=Client):
         except Exception as e:
             detail=str(e)[:300] if isinstance(e,ValueError) else 'Controller sync failed; check network and protocol configuration'
             with conn() as c:
-                c.execute('UPDATE pts_poll SET last_error=? WHERE device=? AND revision=?',(detail,device,r['revision']));log(c,device,kind,'Failed',detail)
+                if isinstance(e,IdentityMismatch):
+                    c.execute('UPDATE pts_poll SET last_error=?,verified=0,auto=0 WHERE device=? AND revision=?',(detail,device,r['revision']))
+                else:
+                    c.execute('UPDATE pts_poll SET last_error=? WHERE device=? AND revision=?',(detail,device,r['revision']))
+                log(c,device,kind,'Failed',detail)
             raise ValueError(detail) from None
     finally:
         with LOCK:BUSY.discard(device)
