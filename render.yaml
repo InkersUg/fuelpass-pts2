@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: fuelpass-pts2
+    runtime: python
+    plan: free
+    region: frankfurt
+    buildCommand: python -m py_compile app.py && python -m unittest -v test_app.py
+    startCommand: python app.py
+    healthCheckPath: /health
+    autoDeployTrigger: commit
+    envVars:
+      - key: ADMIN_USER
+        value: admin
+      - key: ADMIN_PASSWORD
+        generateValue: true
+      - key: CURRENCY
+        value: SAR
