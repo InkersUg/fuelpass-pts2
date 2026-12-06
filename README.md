@@ -15,3 +15,6 @@ Blueprint defaults to free demo service, Frankfurt, generated admin password and
 
 ## Verification
 `python -m unittest -v test_app.py` runs backend tests. `node --check app.js` checks JS syntax if Node is installed. UI is not independently browser-tested.
+
+## V3 operations (FuelSync-inspired, independently implemented)
+Live forecourt uses authenticated UploadStatus snapshots with 15-second browser refresh and freshness labels. Tank gauge monitor uses PTS-2 probe measurements and alarm arrays, with historical UploadTankMeasurement records separate. Missing readings remain unknown, stale/offline/error probes are excluded from live inventory. Probe-to-tank mapping and reported units must be confirmed on site. Reports use all normalized controller transactions in the requested local calendar period (daily/weekly/monthly/quarterly/annual), station filters, exact decimal totals, conflict exclusion, product and station charts, controller IsPaid flag grouping, CSV and print/save PDF. No payment method is inferred, no demo transactions included and no new controller or pump commands are added. All operations are read-only. Free Render storage remains ephemeral.

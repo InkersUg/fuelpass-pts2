@@ -80,5 +80,35 @@ class SyncTests(unittest.TestCase):
   with app.conn() as c:self.creds=pts2.act(c,'controller_register',{'device':other,'station':1,'label':'Second','zone':'Asia/Riyadh','period':30,'timeout':30,'user_id':2})
   self.send([self.packet()],device=other);self.creds=first;self.send([self.packet()])
   with app.conn() as c:self.assertEqual(len(app.state(c)['controller_transactions']),2)
+class OperationsTests(SyncTests):
+ def test_live_and_missing_measurements(self):
+  import operations
+  self.send([{'Id':3,'Type':'UploadStatus','Data':{'Pumps':{'FillingStatus':{'Ids':[2],'Volumes':[4.25]},'OfflineStatus':{'Ids':[3]}},'Probes':{'OnlineStatus':{'Ids':[1,2],'Errors':[2],'HighWaterAlarms':[1],'Measurements':[[1,1000,10,20,20000,100,15000,19900,None,None,57],[2,100,0,None,1000,None,None,None,None,None,None]]}}}}])
+  with app.conn() as c:
+   s=operations.snapshots(c);self.assertEqual(s['inventory'],20000);self.assertEqual(s['pumps'][0]['status'],'Dispensing');self.assertIsNone(s['pumps'][0]['amount']);self.assertEqual(s['tanks'][0]['alarms'],['HighWater']);self.assertEqual(s['tanks'][1]['status'],'Error');self.assertIsNone(s['tanks'][1]['Temperature'])
+ def test_stale_not_live(self):
+  import operations
+  from datetime import datetime,timezone,timedelta
+  self.send([{'Id':3,'Type':'UploadStatus','Data':{'Probes':{'OnlineStatus':{'Ids':[1],'Measurements':[[1,1,0,20,500]]}}}}])
+  with app.conn() as c:
+   s=operations.snapshots(c,now=datetime.now(timezone.utc)+timedelta(minutes=10));self.assertIsNone(s['inventory']);self.assertEqual(s['tanks'][0]['freshness'],'Stale')
+ def test_historical_not_live(self):
+  import operations
+  self.send([{'Id':3,'Type':'UploadTankMeasurement','Data':{'Tank':1,'ProductVolume':900,'Status':'OK'}}])
+  with app.conn() as c:
+   s=operations.snapshots(c);self.assertIsNone(s['inventory']);self.assertEqual(s['measurements'][0]['ProductVolume'],900)
+ def test_calendar_reports(self):
+  import operations
+  self.send([self.packet(1),self.packet(2,Transaction=16,DateTime='2025-08-18T12:00:00',IsPaid=True)])
+  with app.conn() as c:
+   s=operations.reports(c,0,'daily','2025-08-17');self.assertEqual(s['total']['amount'],'2.388');self.assertEqual(s['total']['count'],1);self.assertEqual(s['groups']['paid'][0]['label'],'Unknown')
+   s=operations.reports(c,0,'monthly','2025-08-17');self.assertEqual(s['total']['amount'],'4.776');self.assertEqual(s['total']['count'],2);self.assertIn('4.776',operations.csv_report(s))
+   self.assertEqual(operations.reports(c,999,'annual','2025-08-17')['total']['count'],0)
+ def test_conflicts_excluded(self):
+  import operations
+  self.send([self.packet(1)]);self.send([self.packet(2,Amount=3)])
+  with app.conn() as c:
+   s=operations.reports(c,0,'quarterly','2025-08-17');self.assertEqual(s['conflicts'],1);self.assertIsNone(s['total']['amount'])
 if __name__=='__main__': unittest.main()
+
 

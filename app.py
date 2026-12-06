@@ -3,8 +3,8 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
-import pts2
+from urllib.parse import urlsplit, parse_qs
+import pts2, operations
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -112,8 +112,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200 if urlsplit(self.path).path=='/health' else 401); self.send_header('Content-Length','0'); self.end_headers()
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':2})
+        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':3})
         if not self.admin(): return
+        if path in ('/api/operations','/api/analytics','/api/analytics.csv'):
+            try:
+                params=parse_qs(urlsplit(self.path).query); station=int(params.get('station',['0'])[0])
+                if station<0: raise ValueError('Invalid station')
+                with conn() as c:
+                    if path=='/api/operations': result=operations.snapshots(c,station)
+                    else:result=operations.reports(c,station,params.get('period',['daily'])[0],params.get('date',[datetime.now(timezone.utc).date().isoformat()])[0])
+                if path.endswith('.csv'):return self.reply(200,operations.csv_report(result),'text/csv',{'Content-Disposition':'attachment; filename="fuelpass-analytics.csv"'})
+                return self.reply(200,result)
+            except (ValueError,OverflowError):return self.reply(400,{'error':'Invalid station, date or report period'})
+            except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/state':
             with conn() as c: return self.reply(200,state(c))
         if path=='/api/controller-report.csv':
