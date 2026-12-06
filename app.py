@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-import pts2, operations, polling, threading
+import pts2, operations, polling, threading, access
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS uploads(hash TEXT PRIMARY KEY,device TEXT,type TEXT,p
 CREATE TABLE IF NOT EXISTS status(device TEXT PRIMARY KEY,payload TEXT,received TEXT);''')
         pts2.init(c)
         polling.init(c)
+        access.init(c)
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def money(v):
     try: d=Decimal(str(v)); assert d.is_finite() and d>0 and d<=10000000 and d==d.quantize(Decimal('.01')); return int(d*100)
@@ -107,13 +108,26 @@ class Handler(BaseHTTPRequestHandler):
     def auth(self,user,password):
         expected='Basic '+base64.b64encode((user+':'+password).encode()).decode()
         return bool(password) and hmac.compare_digest(self.headers.get('Authorization',''),expected)
-    def admin(self):
-        if self.auth(ADMIN,PASSWORD): return True
-        self.reply(401,{'error':'Administrator login required'},headers={'WWW-Authenticate':'Basic realm="FuelPass", charset="UTF-8"'}); return False
+    def principal(self):
+        with conn() as c:p=access.session(c,self.headers,ADMIN)
+        if not p and self.headers.get('X-FuelPass-UI')!='1' and self.auth(ADMIN,PASSWORD):
+            p=access.principal(ADMIN,'Administrator',True)
+        return p
+    def require_user(self):
+        try:p=self.principal()
+        except sqlite3.Error:self.reply(503,{'error':'Database unavailable'});return None
+        if not p:self.reply(401,{'error':'Sign in required'})
+        return p
+    def require_feature(self,p,feature,manage=False):
+        if access.permitted(p,feature,manage):return True
+        self.reply(403,{'error':'You do not have permission for this feature'});return False
+    def require_admin(self,p):
+        if p['admin']:return True
+        self.reply(403,{'error':'Administrator access required'});return False
     def do_HEAD(self):
         path=urlsplit(self.path).path
-        public=path=='/health'
-        allowed=public or self.auth(ADMIN,PASSWORD)
+        public=path in ('/health','/','/style.css','/app.js')
+        allowed=public or bool(self.principal())
         self.send_response(200 if allowed else 401)
         if not allowed:self.send_header('WWW-Authenticate','Basic realm="FuelPass", charset="UTF-8"')
         self.send_header('Content-Length','0');self.end_headers()
@@ -123,14 +137,32 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with conn() as c:c.execute('SELECT 1 FROM pts_controllers LIMIT 1').fetchone()
             except sqlite3.Error:return self.reply(503,{'status':'database unavailable'})
-            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':5})
-        if not self.admin(): return
+            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':6})
+        assets={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css'),'/app.js':('app.js','text/javascript')}
+        if path in assets:
+            f,t=assets[path];return self.reply(200,(ROOT/f).read_bytes(),t)
+        p=self.require_user()
+        if not p:return
+        if path=='/api/me':return self.reply(200,p)
+        if path=='/api/users':
+            if not self.require_admin(p):return
+            with conn() as c:return self.reply(200,{'users':access.users(c),'features':access.FEATURES,'manage_features':sorted(access.MANAGE)})
         if path in ('/api/operations','/api/analytics','/api/analytics.csv'):
             try:
                 params=parse_qs(urlsplit(self.path).query); station=int(params.get('station',['0'])[0])
                 if station<0: raise ValueError('Invalid station')
+                if path=='/api/operations':
+                    feature='Tank monitoring' if params.get('view',['forecourt'])[0]=='tanks' else 'Live forecourt'
+                    if not self.require_feature(p,feature):return
+                elif not self.require_feature(p,'Reports & analytics'):return
                 with conn() as c:
-                    if path=='/api/operations': result=operations.snapshots(c,station)
+                    if path=='/api/operations':
+                        result=operations.snapshots(c,station)
+                        if not p['admin']:
+                            if feature=='Tank monitoring':
+                                result['pumps']=[];result['controllers']=[]
+                            else:
+                                result['tanks']=[];result['measurements']=[]
                     else:result=operations.reports(c,station,params.get('period',['daily'])[0],params.get('date',[datetime.now(timezone.utc).date().isoformat()])[0])
                 if path.endswith('.csv'):return self.reply(200,operations.csv_report(result),'text/csv',{'Content-Disposition':'attachment; filename="fuelpass-analytics.csv"'})
                 return self.reply(200,result)
@@ -138,24 +170,26 @@ class Handler(BaseHTTPRequestHandler):
             except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/state':
             try:
-                with conn() as c:return self.reply(200,state(c))
+                with conn() as c:return self.reply(200,access.filter_state(state(c),p))
             except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path=='/api/controller-report.csv':
+            if not self.require_feature(p,'Controller transactions'):return
             with conn() as c: data=pts2.state(c)['controller_transactions']
             s=io.StringIO(); keys=['device','station_name','pump','nozzle','transaction_no','ended','tag','product','volume','price','amount','conflict','received']; w=csv.DictWriter(s,fieldnames=keys,extrasaction='ignore'); w.writeheader()
             for record in data:
                 w.writerow({k: ("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@','\t','\r')) else v) for k,v in record.items()})
             return self.reply(200,s.getvalue(),'text/csv',{'Content-Disposition':'attachment; filename="controller-transactions.csv"'})
         if path=='/api/report.csv':
+            if not self.require_feature(p,'Transactions'):return
             with conn() as c: data=rows(c,'SELECT * FROM sales ORDER BY created DESC')
             s=io.StringIO(); keys=['id','vehicle','station','pump','nozzle','product','litres','amount','created','mode']; w=csv.DictWriter(s,fieldnames=keys);w.writeheader();w.writerows(data);return self.reply(200,s.getvalue(),'text/csv',{'Content-Disposition':'attachment; filename="simulated-sales.csv"'})
-        assets={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css'),'/app.js':('app.js','text/javascript')}
-        if path in assets:
-            f,t=assets[path];return self.reply(200,(ROOT/f).read_bytes(),t)
         self.reply(404,{'error':'Not found'})
     def do_POST(self):
         path=urlsplit(self.path).path; device=path=='/jsonPTS'
-        if not device and not self.admin(): return
+        p=None
+        if not device and path!='/api/login':
+            p=self.require_user()
+            if not p:return
         try:
             if self.headers.get_content_type()!='application/json': raise ValueError('JSON required')
             n=int(self.headers.get('Content-Length','0'))
@@ -163,6 +197,27 @@ class Handler(BaseHTTPRequestHandler):
             raw=self.rfile.read(n); b=json.loads(raw,parse_constant=lambda x: (_ for _ in ()).throw(ValueError('Non-finite JSON number')));
             if not isinstance(b,dict): raise ValueError('JSON object required')
             if not device and self.headers.get('X-FuelPass-Request')!='1': raise ValueError('Missing request header')
+            if path=='/api/login':
+                if not access.limit(b.get('username')):return self.reply(429,{'error':'Too many sign-in attempts; try again in a minute'})
+                with conn() as c:
+                    user=access.check(c,b.get('username'),b.get('password'),ADMIN,PASSWORD)
+                    if user:
+                        access.logout(c,self.headers)
+                        token=access.start(c,user)
+                if not user:return self.reply(401,{'error':'Incorrect username or password'})
+                return self.reply(200,{'user':user},headers={'Set-Cookie':access.cookie(token)})
+            if path=='/api/logout':
+                with conn() as c:access.logout(c,self.headers)
+                return self.reply(200,{'ok':True},headers={'Set-Cookie':access.cookie('',True)})
+            if not device:
+                operation=path[5:] if path.startswith('/api/') else ''
+                if operation in ('user_create','user_update','user_toggle','user_password'):
+                    if not self.require_admin(p):return
+                    with conn() as c:result=access.change(c,operation,b,ADMIN)
+                    return self.reply(200,result)
+                feature=access.POST_FEATURE.get(operation)
+                if not feature:return self.reply(404,{'error':'Unknown operation'})
+                if not self.require_feature(p,feature,True):return
             if path in ('/api/poll_test','/api/poll_sync'):
                 result=polling.execute(conn,b.get('device'),'test' if path.endswith('_test') else 'manual')
                 return self.reply(200,result)

@@ -174,7 +174,7 @@ class DebugTests(PollTests):
   url='http://127.0.0.1:'+str(srv.server_port)
   token='Basic '+base64.b64encode((app.ADMIN+':'+app.PASSWORD).encode()).decode()
   try:
-   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],5)
+   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],6)
    for path in ('/','/app.js','/style.css','/api/state','/api/operations','/api/analytics?date=2025-08-17','/api/analytics.csv?date=2025-08-17'):
     with urllib.request.urlopen(urllib.request.Request(url+path,headers={'Authorization':token}),timeout=5) as r:self.assertEqual(r.status,200)
    with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(url+'/api/state',timeout=5)
@@ -182,7 +182,62 @@ class DebugTests(PollTests):
    with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(urllib.request.Request(url+'/api/poll_save',data=b'{}',headers={'Authorization':token,'Content-Type':'application/json'}),timeout=5)
    self.assertEqual(e.exception.code,400)
   finally:srv.shutdown();srv.server_close();app.PASSWORD=old
+class AccessTests(unittest.TestCase):
+ def setUp(self):
+  self.tmp=tempfile.TemporaryDirectory();app.DB=self.tmp.name+'/access.db';app.init()
+  self.old=app.PASSWORD;app.PASSWORD='admin-test-password'
+  import threading
+  self.srv=app.ThreadingHTTPServer(('127.0.0.1',0),app.Handler);threading.Thread(target=self.srv.serve_forever,daemon=True).start()
+  self.url='http://127.0.0.1:'+str(self.srv.server_port)
+ def tearDown(self):
+  self.srv.shutdown();self.srv.server_close();app.PASSWORD=self.old;self.tmp.cleanup()
+ def request(self,path,body=None,cookie=None):
+  import urllib.request,urllib.error,json
+  headers={'X-FuelPass-UI':'1'}
+  if cookie:headers['Cookie']=cookie
+  if body is not None:headers.update({'Content-Type':'application/json','X-FuelPass-Request':'1'})
+  req=urllib.request.Request(self.url+path,data=json.dumps(body).encode() if body is not None else None,headers=headers)
+  try:
+   with urllib.request.urlopen(req,timeout=10) as r:
+    raw=r.read();return r.status,json.loads(raw) if r.headers.get_content_type()=='application/json' else raw,r.headers
+  except urllib.error.HTTPError as e:
+   with e:return e.code,json.loads(e.read()),e.headers
+ def login(self,u,p):
+  status,_,h=self.request('/api/login',{'username':u,'password':p});self.assertEqual(status,200);self.assertIn('HttpOnly',h['Set-Cookie']);return h['Set-Cookie'].split(';')[0]
+ def test_feature_access_and_revocation(self):
+  admin=self.login(app.ADMIN,app.PASSWORD)
+  self.assertEqual(self.request('/api/user_create',{'username':'analyst','display_name':'Analyst','password':'analyst-password-123','permissions':{'Reports & analytics':'view','Stations':'view'}},admin)[0],200)
+  u=self.login('analyst','analyst-password-123')
+  self.assertEqual(self.request('/api/analytics?date=2025-08-17',cookie=u)[0],200)
+  self.assertEqual(self.request('/api/operations',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/users',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/user_toggle',{'username':'analyst'},u)[0],403)
+  self.assertEqual(self.request('/api/station',{'name':'Unauthorized','device':'x'},u)[0],403)
+  self.assertEqual(self.request('/api/user_update',{'username':'analyst','display_name':'Analyst','permissions':{'Stations':'manage'}},admin)[0],200)
+  self.assertEqual(self.request('/api/station',{'name':'Authorized','device':'x'},u)[0],200)
+  self.assertEqual(self.request('/api/analytics',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/user_toggle',{'username':'analyst'},admin)[0],200)
+  self.assertEqual(self.request('/api/state',cookie=u)[0],401)
+ def test_filtered_state_and_logout(self):
+  admin=self.login(app.ADMIN,app.PASSWORD)
+  self.request('/api/customer',{'name':'Private account','kind':'Corporate'},admin)
+  self.request('/api/user_create',{'username':'tankreader','display_name':'Tank reader','password':'tank-reader-password','permissions':{'Tank monitoring':'view'}},admin)
+  u=self.login('tankreader','tank-reader-password')
+  status,s,_=self.request('/api/state',cookie=u);self.assertEqual(status,200);self.assertEqual(s['customers'],[]);self.assertEqual(s['poll_settings'],[]);self.assertFalse(s['user']['admin'])
+  self.assertEqual(self.request('/api/operations?view=tanks',cookie=u)[0],200)
+  self.assertEqual(self.request('/api/operations?view=forecourt',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/controller-report.csv',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/logout',{},u)[0],200);self.assertEqual(self.request('/api/state',cookie=u)[0],401)
+ def test_password_reset_revokes_session(self):
+  a=self.login(app.ADMIN,app.PASSWORD)
+  self.request('/api/user_create',{'username':'operator','display_name':'Operator','password':'operator-password','permissions':{}},a)
+  u=self.login('operator','operator-password')
+  self.assertEqual(self.request('/api/user_password',{'username':'operator','password':'replacement-password'},a)[0],200)
+  self.assertEqual(self.request('/api/state',cookie=u)[0],401)
+  self.assertEqual(self.request('/api/login',{'username':'operator','password':'operator-password'})[0],401)
+  self.login('operator','replacement-password')
 if __name__=='__main__': unittest.main()
+
 
 
 
