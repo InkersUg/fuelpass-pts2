@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+import pts2
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -30,6 +31,7 @@ CREATE TABLE IF NOT EXISTS ledger(id TEXT PRIMARY KEY,customer INTEGER REFERENCE
 CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,action TEXT,detail TEXT,created TEXT);
 CREATE TABLE IF NOT EXISTS uploads(hash TEXT PRIMARY KEY,device TEXT,type TEXT,packet INTEGER,payload TEXT,received TEXT);
 CREATE TABLE IF NOT EXISTS status(device TEXT PRIMARY KEY,payload TEXT,received TEXT);''')
+        pts2.init(c)
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def money(v):
     try: d=Decimal(str(v)); assert d.is_finite() and d>0 and d<=10000000 and d==d.quantize(Decimal('.01')); return int(d*100)
@@ -40,7 +42,7 @@ def field(b,k,maxlen=100):
     return s.strip()
 def audit(c,a,d): c.execute('INSERT INTO audit(action,detail,created) VALUES(?,?,?)',(a,d,now()))
 def state(c):
-    return {'currency':CURRENCY,'customers':rows(c,'SELECT * FROM customers ORDER BY id DESC'),'vehicles':rows(c,'SELECT v.*,c.name customer_name FROM vehicles v JOIN customers c ON v.customer=c.id ORDER BY v.id DESC'),'stations':rows(c,'SELECT * FROM stations ORDER BY id DESC'),'sales':rows(c,'SELECT s.*,v.plate,st.name station_name FROM sales s JOIN vehicles v ON s.vehicle=v.id JOIN stations st ON s.station=st.id ORDER BY created DESC LIMIT 500'),'ledger':rows(c,'SELECT l.*,c.name FROM ledger l JOIN customers c ON l.customer=c.id ORDER BY created DESC LIMIT 500'),'audit':rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 100'),'uploads':rows(c,'SELECT device,type,packet,received,payload FROM uploads ORDER BY received DESC LIMIT 100'),'status':rows(c,'SELECT * FROM status'),'receiver_enabled':bool(DEVICE_ID and DEVICE_SECRET)}
+    return {**pts2.state(c),'currency':CURRENCY,'customers':rows(c,'SELECT * FROM customers ORDER BY id DESC'),'vehicles':rows(c,'SELECT v.*,c.name customer_name FROM vehicles v JOIN customers c ON v.customer=c.id ORDER BY v.id DESC'),'stations':rows(c,'SELECT * FROM stations ORDER BY id DESC'),'sales':rows(c,'SELECT s.*,v.plate,st.name station_name FROM sales s JOIN vehicles v ON s.vehicle=v.id JOIN stations st ON s.station=st.id ORDER BY created DESC LIMIT 500'),'ledger':rows(c,'SELECT l.*,c.name FROM ledger l JOIN customers c ON l.customer=c.id ORDER BY created DESC LIMIT 500'),'audit':rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 100'),'uploads':rows(c,'SELECT device,type,packet,received,payload FROM uploads ORDER BY received DESC LIMIT 100'),'status':rows(c,'SELECT * FROM status'),'receiver_enabled':bool(c.execute('SELECT 1 FROM pts_controllers WHERE active=1 LIMIT 1').fetchone())}
 def act(c,action,b):
     c.execute('BEGIN IMMEDIATE')
     if action=='customer':
@@ -106,12 +108,20 @@ class Handler(BaseHTTPRequestHandler):
     def admin(self):
         if self.auth(ADMIN,PASSWORD): return True
         self.reply(401,{'error':'Administrator login required'},headers={'WWW-Authenticate':'Basic realm="FuelPass", charset="UTF-8"'}); return False
+    def do_HEAD(self):
+        self.send_response(200 if urlsplit(self.path).path=='/health' else 401); self.send_header('Content-Length','0'); self.end_headers()
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False})
+        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':2})
         if not self.admin(): return
         if path=='/api/state':
             with conn() as c: return self.reply(200,state(c))
+        if path=='/api/controller-report.csv':
+            with conn() as c: data=pts2.state(c)['controller_transactions']
+            s=io.StringIO(); keys=['device','station_name','pump','nozzle','transaction_no','ended','tag','product','volume','price','amount','conflict','received']; w=csv.DictWriter(s,fieldnames=keys,extrasaction='ignore'); w.writeheader()
+            for record in data:
+                w.writerow({k: ("'"+v if isinstance(v,str) and v.startswith(('=','+','-','@','\t','\r')) else v) for k,v in record.items()})
+            return self.reply(200,s.getvalue(),'text/csv',{'Content-Disposition':'attachment; filename="controller-transactions.csv"'})
         if path=='/api/report.csv':
             with conn() as c: data=rows(c,'SELECT * FROM sales ORDER BY created DESC')
             s=io.StringIO(); keys=['id','vehicle','station','pump','nozzle','product','litres','amount','created','mode']; w=csv.DictWriter(s,fieldnames=keys);w.writeheader();w.writerows(data);return self.reply(200,s.getvalue(),'text/csv',{'Content-Disposition':'attachment; filename="simulated-sales.csv"'})
@@ -121,21 +131,21 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404,{'error':'Not found'})
     def do_POST(self):
         path=urlsplit(self.path).path; device=path=='/jsonPTS'
-        if device:
-            if not DEVICE_ID or not self.auth(DEVICE_ID,DEVICE_SECRET): return self.reply(401,{'error':'Device authentication required'})
-        elif not self.admin(): return
+        if not device and not self.admin(): return
         try:
             if self.headers.get_content_type()!='application/json': raise ValueError('JSON required')
             n=int(self.headers.get('Content-Length','0'))
             if not 0<n<=1024*1024: raise ValueError('Invalid request length')
-            b=json.loads(self.rfile.read(n));
+            raw=self.rfile.read(n); b=json.loads(raw);
             if not isinstance(b,dict): raise ValueError('JSON object required')
             if not device and self.headers.get('X-FuelPass-Request')!='1': raise ValueError('Missing request header')
             with conn() as c:
-                if device: result=ingest(c,b)
+                if device: result,sig=pts2.ingest(c,b,self.headers,raw)
+                elif path.startswith('/api/controller_'): result=pts2.act(c,path[5:],b)
                 elif path.startswith('/api/'): act(c,path[5:],b);result={'ok':True}
                 else: return self.reply(404,{'error':'Not found'})
-            self.reply(200,result)
+            self.reply(200,result,headers={'X-Data-Signature':sig} if device else None)
+        except PermissionError: self.reply(401,{'error':'Device authentication failed'},headers={'WWW-Authenticate':'Basic realm="PTS-2"'})
         except (ValueError,KeyError,TypeError,sqlite3.IntegrityError,OverflowError) as e: self.reply(400,{'error':str(e) if not isinstance(e,sqlite3.IntegrityError) else 'Duplicate or invalid record'})
         except sqlite3.Error: self.reply(503,{'error':'Database unavailable'})
 if __name__=='__main__':
