@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-import pts2, operations
+import pts2, operations, polling, threading
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY,action TEXT,detail TEXT,
 CREATE TABLE IF NOT EXISTS uploads(hash TEXT PRIMARY KEY,device TEXT,type TEXT,packet INTEGER,payload TEXT,received TEXT);
 CREATE TABLE IF NOT EXISTS status(device TEXT PRIMARY KEY,payload TEXT,received TEXT);''')
         pts2.init(c)
+        polling.init(c)
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def money(v):
     try: d=Decimal(str(v)); assert d.is_finite() and d>0 and d<=10000000 and d==d.quantize(Decimal('.01')); return int(d*100)
@@ -42,7 +43,7 @@ def field(b,k,maxlen=100):
     return s.strip()
 def audit(c,a,d): c.execute('INSERT INTO audit(action,detail,created) VALUES(?,?,?)',(a,d,now()))
 def state(c):
-    return {**pts2.state(c),'currency':CURRENCY,'customers':rows(c,'SELECT * FROM customers ORDER BY id DESC'),'vehicles':rows(c,'SELECT v.*,c.name customer_name FROM vehicles v JOIN customers c ON v.customer=c.id ORDER BY v.id DESC'),'stations':rows(c,'SELECT * FROM stations ORDER BY id DESC'),'sales':rows(c,'SELECT s.*,v.plate,st.name station_name FROM sales s JOIN vehicles v ON s.vehicle=v.id JOIN stations st ON s.station=st.id ORDER BY created DESC LIMIT 500'),'ledger':rows(c,'SELECT l.*,c.name FROM ledger l JOIN customers c ON l.customer=c.id ORDER BY created DESC LIMIT 500'),'audit':rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 100'),'uploads':rows(c,'SELECT device,type,packet,received,payload FROM uploads ORDER BY received DESC LIMIT 100'),'status':rows(c,'SELECT * FROM status'),'receiver_enabled':bool(c.execute('SELECT 1 FROM pts_controllers WHERE active=1 LIMIT 1').fetchone())}
+    return {**pts2.state(c),**polling.state(c),'currency':CURRENCY,'customers':rows(c,'SELECT * FROM customers ORDER BY id DESC'),'vehicles':rows(c,'SELECT v.*,c.name customer_name FROM vehicles v JOIN customers c ON v.customer=c.id ORDER BY v.id DESC'),'stations':rows(c,'SELECT * FROM stations ORDER BY id DESC'),'sales':rows(c,'SELECT s.*,v.plate,st.name station_name FROM sales s JOIN vehicles v ON s.vehicle=v.id JOIN stations st ON s.station=st.id ORDER BY created DESC LIMIT 500'),'ledger':rows(c,'SELECT l.*,c.name FROM ledger l JOIN customers c ON l.customer=c.id ORDER BY created DESC LIMIT 500'),'audit':rows(c,'SELECT * FROM audit ORDER BY id DESC LIMIT 100'),'uploads':rows(c,'SELECT device,type,packet,received,payload FROM uploads ORDER BY received DESC LIMIT 100'),'status':rows(c,'SELECT * FROM status'),'receiver_enabled':bool(c.execute('SELECT 1 FROM pts_controllers WHERE active=1 LIMIT 1').fetchone())}
 def act(c,action,b):
     c.execute('BEGIN IMMEDIATE')
     if action=='customer':
@@ -112,7 +113,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200 if urlsplit(self.path).path=='/health' else 401); self.send_header('Content-Length','0'); self.end_headers()
     def do_GET(self):
         path=urlsplit(self.path).path
-        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':3})
+        if path=='/health': return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':4})
         if not self.admin(): return
         if path in ('/api/operations','/api/analytics','/api/analytics.csv'):
             try:
@@ -150,8 +151,12 @@ class Handler(BaseHTTPRequestHandler):
             raw=self.rfile.read(n); b=json.loads(raw);
             if not isinstance(b,dict): raise ValueError('JSON object required')
             if not device and self.headers.get('X-FuelPass-Request')!='1': raise ValueError('Missing request header')
+            if path in ('/api/poll_test','/api/poll_sync'):
+                result=polling.execute(conn,b.get('device'),'test' if path.endswith('_test') else 'manual')
+                return self.reply(200,result)
             with conn() as c:
-                if device: result,sig=pts2.ingest(c,b,self.headers,raw)
+                if path=='/api/poll_save': result=polling.save(c,b)
+                elif device: result,sig=pts2.ingest(c,b,self.headers,raw)
                 elif path.startswith('/api/controller_'): result=pts2.act(c,path[5:],b)
                 elif path.startswith('/api/'): act(c,path[5:],b);result={'ok':True}
                 else: return self.reply(404,{'error':'Not found'})
@@ -162,4 +167,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     if len(PASSWORD)<12: raise SystemExit('Set ADMIN_PASSWORD to at least 12 characters')
     if DEVICE_SECRET and len(DEVICE_SECRET)<24: raise SystemExit('PTS2_SECRET must be at least 24 characters')
-    init(); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()
+    init(); threading.Thread(target=polling.worker,args=(conn,),daemon=True).start(); ThreadingHTTPServer(('0.0.0.0',int(os.getenv('PORT','8000'))),Handler).serve_forever()

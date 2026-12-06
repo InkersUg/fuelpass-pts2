@@ -109,6 +109,40 @@ class OperationsTests(SyncTests):
   self.send([self.packet(1)]);self.send([self.packet(2,Amount=3)])
   with app.conn() as c:
    s=operations.reports(c,0,'quarterly','2025-08-17');self.assertEqual(s['conflicts'],1);self.assertIsNone(s['total']['amount'])
+class PollTests(SyncTests):
+ def settings(self,auto=False):
+  import polling
+  with app.conn() as c:return polling.save(c,{'device':self.device,'host':'pts.example.com','port':443,'protocol':'https','auth':'digest','username':'monitor','auto':auto})
+ def fake(self,r):
+  class Fake:
+   def call(self,typ,d=None):
+    responses={'GetUniqueIdentifier':('UniqueIdentifier',{'Id':r['device']}),'GetControllerType':('ControllerType',{'Type':'PTS-2 PRO'}),'GetFirmwareInformation':('FirmwareInformation',{'Version':'test'}),'GetDateTime':('DateTime',{'DateTime':'2025-08-17T13:00:00','UTCOffset':180}),'GetPumpsConfiguration':('PumpsConfiguration',{'Pumps':[{'Id':1}]}),'GetProbesConfiguration':('ProbesConfiguration',{'Probes':[{'Id':1}]}),'GetFuelGradesConfiguration':('FuelGradesConfiguration',{}),'GetFuelGradesPrices':('FuelGradesPrices',{}),'PumpGetStatus':('PumpFillingStatus',{'Pump':1,'Nozzle':1,'Volume':2.5}),'ProbeGetMeasurements':('ProbeMeasurements',{'Probe':1,'Status':'OK','ProductVolume':1500,'Temperature':27}),'ReportGetPumpTransactions':('ReportPumpTransactions',[{'Pump':1,'Nozzle':2,'Transaction':15,'DateTime':'2025-08-17T12:00:00','Volume':1.125,'Price':2.123,'Amount':2.388,'Tag':'ABC123'}])}
+    return responses[typ]
+  return Fake()
+ def test_poll_approval(self):
+  import polling
+  self.settings()
+  with app.conn() as c:r=c.execute('select * from pts_poll').fetchone()
+  self.assertRaises(ValueError,polling.approved,r)
+  self.assertRaises(ValueError,polling.host_value,'https://evil.example/path')
+  self.assertRaises(ValueError,polling.host_value,'169.254.169.254')
+ def test_poll_auto_requires_identity(self):
+  self.assertRaises(ValueError,self.settings,True)
+ def test_poll_verify_and_sync(self):
+  import polling,operations
+  self.settings();polling.execute(app.conn,self.device,'test',self.fake);self.settings(True)
+  polling.execute(app.conn,self.device,'manual',self.fake);polling.execute(app.conn,self.device,'auto',self.fake)
+  with app.conn() as c:
+   self.assertEqual(c.execute('select count(*) from pts_transactions').fetchone()[0],1)
+   self.assertEqual(operations.snapshots(c)['inventory'],1500)
+   self.assertEqual(c.execute('select count(*) from pts_sync_history').fetchone()[0],3)
+ def test_poll_identity_mismatch(self):
+  import polling
+  self.settings()
+  def wrong(r):return self.fake({**r,'device':'ABCD'})
+  self.assertRaises(ValueError,polling.execute,app.conn,self.device,'test',wrong)
+  with app.conn() as c:self.assertFalse(c.execute('select verified from pts_poll').fetchone()[0])
 if __name__=='__main__': unittest.main()
+
 
 
