@@ -184,6 +184,8 @@ class DebugTests(PollTests):
   finally:srv.shutdown();srv.server_close();app.PASSWORD=old
 class AccessTests(unittest.TestCase):
  def setUp(self):
+  import access
+  with access.LOCK:access.ATTEMPTS.clear()
   self.tmp=tempfile.TemporaryDirectory();app.DB=self.tmp.name+'/access.db';app.init()
   self.old=app.PASSWORD;app.PASSWORD='admin-test-password'
   import threading

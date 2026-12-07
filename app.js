@@ -143,7 +143,7 @@ async function load(){const request=++seq;try{const d=await api('/api/monitor/'+
 for(const i of [station,start,end,category])i.onchange=load;f.append(action('Refresh',load));
 function draw(d){out.replaceChildren();if(kind==='alarms'){
 const records=d.alarms;opmetric(out,[['Current alerts',String(records.filter(r=>r.freshness==='Current').length),'Controller-reported'],['Unacknowledged',String(records.filter(r=>!r.ack).length),'Visible records'],['Connectivity advisories',String(records.filter(r=>r.source==='Portal connectivity').length),'Not hardware alarms']]);
-const p=opPanel(out,'Alarm console','Refreshed on demand. A new snapshot can require a new acknowledgement. Historical alerts are not active conditions.');
+const p=opPanel(out,'Alarm console','Refreshes every 15 seconds. A new snapshot can require a new acknowledgement. Historical alerts are not active conditions.');
 table(p,['Station','Equipment','Alarm','Severity','Freshness','Received UTC','Acknowledgement','Action'],records,r=>{const actions=el('div',undefined,'user-actions');if(r.detail)actions.append(action('Inspect',()=>inspect(p,JSON.stringify(r.detail))));if(!r.ack&&canManage(selected))actions.append(action('Acknowledge',async()=>{if(!confirm('Record review of this alarm snapshot? Hardware alarm remains unchanged.'))return;try{await api('/api/alarm_ack',{id:r.id,note:''});await load();}catch(e){message(e.message,true);}}));return [r.station_name,r.equipment,r.code,r.severity,r.freshness,r.received,r.ack?r.ack.actor+' · '+r.ack.acknowledged:'Not acknowledged',actions];});
 }else if(kind==='equipment'){
 const p=opPanel(out,'Equipment registry','Observed equipment appears automatically; register metadata to identify individual pumps and tank probes. Missing readings remain unknown.');
@@ -154,6 +154,6 @@ table(p,['Station','Controller','Type / ID','Label','Product','Capacity L','Stat
 }else{
 const p=opPanel(out,'Operational report',d.records.length+' records'+(d.truncated?' (limited to 2,000; narrow date range)':'')+' · received UTC, not necessarily event time.');const a=el('a','Export CSV','primary');a.href='/api/monitor/telemetry.csv?'+query();p.append(a,action('Print / save PDF',()=>window.print()));table(p,['Station','Controller','Received UTC','Type','Details'],d.records,r=>[r.station_name,r.device,r.received,r.type,action('Inspect',()=>inspect(p,JSON.stringify(r.payload)))]);}
 }
-load();}
+load();if(kind==='alarms')opsTimer=setInterval(load,15000);}
 
 refresh().then(route).catch(e=>{if(signedIn)message(e.message,true);else if(!$('content').querySelector('.login-panel'))loginView();});
