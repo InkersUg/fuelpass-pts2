@@ -174,7 +174,7 @@ class DebugTests(PollTests):
   url='http://127.0.0.1:'+str(srv.server_port)
   token='Basic '+base64.b64encode((app.ADMIN+':'+app.PASSWORD).encode()).decode()
   try:
-   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],7)
+   with urllib.request.urlopen(url+'/health',timeout=5) as r:self.assertEqual(json.load(r)['sync_version'],8)
    for path in ('/','/app.js','/style.css','/api/state','/api/operations','/api/analytics?date=2025-08-17','/api/analytics.csv?date=2025-08-17'):
     with urllib.request.urlopen(urllib.request.Request(url+path,headers={'Authorization':token}),timeout=5) as r:self.assertEqual(r.status,200)
    with self.assertRaises(urllib.error.HTTPError) as e:urllib.request.urlopen(url+'/api/state',timeout=5)
@@ -270,7 +270,36 @@ class WorkflowTests(AccessTests):
    self.assertEqual(self.request('/api/workflow_'+kind,{'operation':'create',**b},a)[0],200)
   self.assertEqual(self.request('/api/workflow/maintenance',cookie=a)[1]['records'][0]['advisory'],'Overdue')
   self.assertEqual(self.request('/api/workflow/compliance',cookie=a)[1]['records'][0]['advisory'],'Overdue')
+class MonitorTests(SyncTests):
+ def test_alarm_ack_and_equipment(self):
+  import monitoring
+  self.send([{'Id':22,'Type':'UploadStatus','Data':{'Probes':{'OnlineStatus':{'Ids':[1],'HighWaterAlarms':[1],'Measurements':[[1,100,3,25,900]]}}}}])
+  with app.conn() as c:
+   rows=monitoring.alarms(c)['alarms'];r=next(x for x in rows if x['code']=='HighWater');self.assertIsNone(r['ack']);key=r['id']
+  with app.conn() as c:monitoring.acknowledge(c,{'id':key,'note':'Reviewed'},'operator')
+  with app.conn() as c:
+   r=next(x for x in monitoring.alarms(c)['alarms'] if x['id']==key);self.assertEqual(r['ack']['actor'],'operator')
+  with app.conn() as c:monitoring.save_equipment(c,{'device':self.device,'kind':'probe','logical_id':1,'label':'Diesel 1','capacity':'1000'},'admin')
+  with app.conn() as c:
+   r=monitoring.equipment(c)['equipment'][0];self.assertEqual(r['label'],'Diesel 1');self.assertEqual(r['volume'],900)
+ def test_operational_report(self):
+  import monitoring
+  from datetime import datetime,timezone
+  self.send([{'Id':23,'Type':'UploadTankMeasurement','Data':{'Tank':1,'ProductVolume':900}}])
+  today=datetime.now(timezone.utc).date().isoformat()
+  with app.conn() as c:
+   report=monitoring.telemetry(c,0,'levels',today,today);self.assertEqual(len(report['records']),1);self.assertIn('900',monitoring.export(report));self.assertEqual(monitoring.telemetry(c,999,'levels',today,today)['records'],[])
+class MonitorAccessTests(AccessTests):
+ def test_monitor_permissions(self):
+  a=self.login(app.ADMIN,app.PASSWORD)
+  self.request('/api/user_create',{'username':'alarmreader','display_name':'Alarm reader','password':'alarm-reader-123','permissions':{'Alarm monitoring':'view'}},a)
+  u=self.login('alarmreader','alarm-reader-123')
+  self.assertEqual(self.request('/api/monitor/alarms',cookie=u)[0],200)
+  self.assertEqual(self.request('/api/monitor/equipment',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/monitor/telemetry.csv',cookie=u)[0],403)
+  self.assertEqual(self.request('/api/alarm_ack',{'id':'fake'},u)[0],403)
 if __name__=='__main__': unittest.main()
+
 
 
 

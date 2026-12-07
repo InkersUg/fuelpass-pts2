@@ -4,7 +4,7 @@ from decimal import Decimal, InvalidOperation
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
-import pts2, operations, polling, threading, access, workflows
+import pts2, operations, polling, threading, access, workflows, monitoring
 ROOT=Path(__file__).parent
 DB=os.getenv('DB_PATH',str(ROOT/'fuelpass.db'))
 ADMIN=os.getenv('ADMIN_USER','admin')
@@ -36,6 +36,7 @@ CREATE TABLE IF NOT EXISTS status(device TEXT PRIMARY KEY,payload TEXT,received 
         polling.init(c)
         access.init(c)
         workflows.init(c)
+        monitoring.init(c)
 def rows(c,q,args=()): return [dict(r) for r in c.execute(q,args)]
 def money(v):
     try: d=Decimal(str(v)); assert d.is_finite() and d>0 and d<=10000000 and d==d.quantize(Decimal('.01')); return int(d*100)
@@ -138,13 +139,28 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 with conn() as c:c.execute('SELECT 1 FROM pts_controllers LIMIT 1').fetchone()
             except sqlite3.Error:return self.reply(503,{'status':'database unavailable'})
-            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':7})
+            return self.reply(200,{'status':'ok','controller':'PTS-2','live_control':False,'sync_version':8})
         assets={'/':('index.html','text/html; charset=utf-8'),'/style.css':('style.css','text/css'),'/app.js':('app.js','text/javascript')}
         if path in assets:
             f,t=assets[path];return self.reply(200,(ROOT/f).read_bytes(),t)
         p=self.require_user()
         if not p:return
         if path=='/api/me':return self.reply(200,p)
+        if path in ('/api/monitor/alarms','/api/monitor/equipment','/api/monitor/telemetry','/api/monitor/telemetry.csv'):
+            key=path.rsplit('/',1)[1].split('.')[0]
+            if not self.require_feature(p,monitoring.FEATURES[key]):return
+            try:
+                params=parse_qs(urlsplit(self.path).query);station=int(params.get('station',['0'])[0])
+                if station<0:raise ValueError('Invalid station')
+                today=datetime.now(timezone.utc).date().isoformat()
+                with conn() as c:
+                    if key=='alarms':result=monitoring.alarms(c,station)
+                    elif key=='equipment':result=monitoring.equipment(c,station)
+                    else:result=monitoring.telemetry(c,station,params.get('kind',['levels'])[0],params.get('start',[today])[0],params.get('end',[today])[0])
+                if path.endswith('.csv'):return self.reply(200,monitoring.export(result),'text/csv',{'Content-Disposition':'attachment; filename="pts2-operational-report.csv"'})
+                return self.reply(200,result)
+            except (ValueError,OverflowError):return self.reply(400,{'error':'Invalid station or report parameters'})
+            except sqlite3.Error:return self.reply(503,{'error':'Database unavailable'})
         if path.startswith('/api/workflow/'):
             key=path.rsplit('/',1)[1];export=key.endswith('.csv');kind=key[:-4] if export else key
             if kind not in workflows.FEATURES:return self.reply(404,{'error':'Unknown workflow'})
@@ -232,7 +248,9 @@ class Handler(BaseHTTPRequestHandler):
                 result=polling.execute(conn,b.get('device'),'test' if path.endswith('_test') else 'manual')
                 return self.reply(200,result)
             with conn() as c:
-                if path.startswith('/api/workflow_'):result=workflows.action(c,path[len('/api/workflow_'):],b,p['username'])
+                if path=='/api/equipment_save':result=monitoring.save_equipment(c,b,p['username'])
+                elif path=='/api/alarm_ack':result=monitoring.acknowledge(c,b,p['username'])
+                elif path.startswith('/api/workflow_'):result=workflows.action(c,path[len('/api/workflow_'):],b,p['username'])
                 elif path=='/api/poll_save': result=polling.save(c,b)
                 elif device: result,sig=pts2.ingest(c,b,self.headers,raw)
                 elif path.startswith('/api/controller_'): result=pts2.act(c,path[5:],b)

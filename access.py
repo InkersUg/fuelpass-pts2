@@ -9,6 +9,10 @@ from workflows import FEATURES as WORKFLOW_FEATURES
 FEATURES.extend(WORKFLOW_FEATURES.values())
 MANAGE.update(WORKFLOW_FEATURES.values())
 POST_FEATURE.update({'workflow_'+k:v for k,v in WORKFLOW_FEATURES.items()})
+from monitoring import FEATURES as MONITOR_FEATURES, MANAGE as MONITOR_MANAGE
+FEATURES.extend(MONITOR_FEATURES.values())
+MANAGE.update(MONITOR_MANAGE)
+POST_FEATURE.update({'equipment_save':'Equipment management','alarm_ack':'Alarm monitoring'})
 TTL=43200
 def init(c):
     c.executescript("""CREATE TABLE IF NOT EXISTS app_users(username TEXT PRIMARY KEY,display_name TEXT NOT NULL,salt TEXT NOT NULL,password_hash TEXT NOT NULL,permissions TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,created TEXT NOT NULL);
